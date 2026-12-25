@@ -7,4 +7,7 @@
 - 車站與站間時間（Station、S2STravelTime、StationOfLine）存在 localStorage，7 天更新一次。
 - 金鑰（Client Id / Secret）存在使用者瀏覽器 localStorage，token 快取到過期。
 - 有金鑰時每 30 秒自動更新，沒金鑰時只在按「更新」時讀。
-- 底圖：CARTO + OpenStreetMap。
+- 地圖：MapLibre GL + OpenFreeMap（OpenStreetMap 圖資，免金鑰）。
+- 查詢：公車路線、車牌、捷運站名；選路線只顯示該路線並縮放到它，選車站顯示即時到站看板。
+- 附近：用手機定位找直線距離最近的 8 輛公車和 2 個捷運站（含到站看板）。
+- 3D：地圖傾斜、OpenStreetMap 建築高度立體化，公車和列車畫成依行進方向的立體方塊（刻意放大）。
