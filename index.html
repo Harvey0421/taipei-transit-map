@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>台北公車捷運即時地圖</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#16191d);--ink:light-dark(#15181c,#eef1f4);--mute:light-dark(#5b6470,#9aa4b1);--line:light-dark(#d9dde2,#2c3238);--bus:#0d7680;--warn:#b3261e}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%}
+body{font:15px/1.45 "Noto Sans TC",system-ui,sans-serif;color:var(--ink);background:var(--bg)}
+#map{position:fixed;inset:0}
+#bar{position:fixed;z-index:1000;top:10px;left:10px;right:10px;max-width:440px;background:var(--bg);border:1px solid var(--line);border-radius:14px;padding:10px 12px;box-shadow:0 4px 18px rgba(0,0,0,.18)}
+#bar .top{display:flex;gap:8px;align-items:center}
+h1{font-size:17px;margin:0;flex:1;font-weight:800}
+button{font:inherit;min-height:40px;padding:0 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+button.main{background:var(--bus);color:#fff;border-color:var(--bus)}
+.chips{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
+.chips label{display:flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:999px;padding:4px 12px;min-height:36px}
+input[type=text],input[type=password]{font-size:16px;width:100%;padding:9px 10px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+#q{margin-top:8px}
+#status{margin-top:6px;font-size:13px;color:var(--mute)}
+#status .err{color:var(--warn)}
+#sheet{position:fixed;inset:0;z-index:2000;background:rgba(0,0,0,.45);display:none;align-items:flex-end;justify-content:center}
+#sheet.on{display:flex}
+#sheet .card{background:var(--bg);width:100%;max-width:520px;border-radius:16px 16px 0 0;padding:18px 16px 24px}
+#sheet h2{margin:0 0 6px;font-size:18px}
+#sheet p{margin:6px 0;color:var(--mute);font-size:14px}
+#sheet .f{margin:10px 0}
+#sheet .f span{display:block;font-size:13px;margin-bottom:4px}
+#sheet .btns{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;vertical-align:middle}
+.leaflet-popup-content{font-size:14px;margin:10px 12px}
+:focus-visible{outline:3px solid #f2a900;outline-offset:2px}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="bar">
+  <div class="top">
+    <h1>台北即時車輛</h1>
+    <button id="refresh" class="main">更新</button>
+    <button id="locate">定位</button>
+    <button id="gear">金鑰</button>
+  </div>
+  <div class="chips">
+    <label><input type="checkbox" id="showBus" checked> <span class="dot" style="background:var(--bus)"></span> 公車 <b id="nBus">–</b></label>
+    <label><input type="checkbox" id="showMrt" checked> <span class="dot" style="background:#e3002c"></span> 捷運（估算）<b id="nMrt">–</b></label>
+  </div>
+  <input type="text" id="q" placeholder="只看某條公車路線，例如 307 或 紅30" autocomplete="off">
+  <div id="status">載入中…</div>
+</div>
+
+<div id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+  <div class="card">
+    <h2 id="sheetTitle">TDX API 金鑰</h2>
+    <p>到 TDX 運輸資料流通服務註冊會員後，在「會員中心 › 資料服務 › API 金鑰」可以看到 Client Id 和 Client Secret。貼在這裡後，地圖會每 30 秒自動更新。</p>
+    <p>金鑰只存在這支手機的瀏覽器裡，不會送到 TDX 以外的地方。</p>
+    <label class="f"><span>Client Id</span><input type="text" id="cid" autocomplete="off"></label>
+    <label class="f"><span>Client Secret</span><input type="password" id="csec" autocomplete="off"></label>
+    <div class="btns">
+      <button id="clearKey">清除金鑰</button>
+      <button id="closeSheet">取消</button>
+      <button id="saveKey" class="main">儲存</button>
+    </div>
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+{
+const API = 'https://tdx.transportdata.tw/api/basic';
+const TOKEN_URL = 'https://tdx.transportdata.tw/auth/realms/TDXConnect/protocol/openid-connect/token';
+const REFRESH_MS = 30000;
+const METRO_OPS = ['TRTC', 'NTMC']; // 台北捷運、新北捷運（環狀線、淡海輕軌、安坑輕軌）
+const LINE_COLOR = {BL:'#0070bd', BR:'#c48c31', R:'#e3002c', G:'#008659', O:'#f8b61c', Y:'#fedb00', V:'#d6a400', K:'#a3886b'};
+const LINE_NAME = {BL:'板南線', BR:'文湖線', R:'淡水信義線', G:'松山新店線', O:'中和新蘆線', Y:'環狀線', V:'淡海輕軌', K:'安坑輕軌'};
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const store = {
+  get(k){ try { return JSON.parse(localStorage.getItem(k)); } catch(e){ return null; } },
+  set(k,v){ try { localStorage.setItem(k, JSON.stringify(v)); } catch(e){} },
+  del(k){ try { localStorage.removeItem(k); } catch(e){} }
+};
+const lineOf = id => (String(id).match(/^[A-Z]+/) || [''])[0];
+
+// ---------- 地圖 ----------
+const dark = matchMedia('(prefers-color-scheme: dark)').matches;
+const map = L.map('map', {preferCanvas:true, zoomControl:false}).setView([25.045, 121.53], 12);
+L.control.zoom({position:'bottomright'}).addTo(map);
+L.tileLayer(`https://{s}.basemaps.cartocdn.com/${dark?'dark_all':'light_all'}/{z}/{x}/{y}{r}.png`, {
+  maxZoom: 19, subdomains: 'abcd',
+  attribution: '&copy; OpenStreetMap 貢獻者 &copy; CARTO · 資料：交通部 TDX'
+}).addTo(map);
+const busLayer = L.layerGroup().addTo(map);
+const mrtLineLayer = L.layerGroup().addTo(map);
+const trainLayer = L.layerGroup().addTo(map);
+const renderer = L.canvas({padding:.3});
+
+// ---------- TDX ----------
+function cred(){ return store.get('tdx_cred'); }
+async function getToken(){
+  const c = cred(); if (!c) return null;
+  const t = store.get('tdx_token');
+  if (t && t.exp > Date.now() + 60000) return t.v;
+  const r = await fetch(TOKEN_URL, {method:'POST', headers:{'content-type':'application/x-www-form-urlencoded'},
+    body: new URLSearchParams({grant_type:'client_credentials', client_id:c.id, client_secret:c.secret})});
+  if (!r.ok) throw new Error('金鑰驗證失敗（' + r.status + '），請檢查 Client Id 和 Secret');
+  const j = await r.json();
+  store.set('tdx_token', {v:j.access_token, exp:Date.now() + (j.expires_in||86400)*1000});
+  return j.access_token;
+}
+async function tdx(path){
+  const tk = await getToken();
+  const url = API + path + (path.includes('?') ? '&' : '?') + '$format=JSON';
+  const r = await fetch(url, {headers: tk ? {authorization:'Bearer ' + tk} : {}});
+  if (r.status === 401) { store.del('tdx_token'); throw new Error('金鑰無效或過期'); }
+  if (r.status === 429) throw new Error(tk ? '超過 TDX 呼叫次數上限，稍後再試' : '沒有金鑰的免費次數用完了，請加入 TDX 金鑰');
+  if (!r.ok) throw new Error('TDX 回應 ' + r.status);
+  return r.json();
+}
+
+// ---------- 公車：真實 GPS ----------
+let buses = [];
+async function loadBuses(){
+  const sel = '$select=PlateNumb,RouteName,Direction,BusPosition,Speed,GPSTime';
+  const res = await Promise.allSettled(['Taipei','NewTaipei'].map(c => tdx(`/v2/Bus/RealTimeByFrequency/City/${c}?${sel}`)));
+  const byPlate = new Map(); let err = null;
+  for (const r of res) {
+    if (r.status !== 'fulfilled') { err = r.reason; continue; }
+    for (const b of r.value) {
+      const p = b.BusPosition;
+      if (!p || !p.PositionLat || !p.PositionLon) continue;
+      const old = byPlate.get(b.PlateNumb);
+      if (!old || String(b.GPSTime) > String(old.GPSTime)) byPlate.set(b.PlateNumb, b);
+    }
+  }
+  if (!byPlate.size && err) throw err;
+  const cutoff = Date.now() - 5*60000; // 5 分鐘以上沒回報的車不顯示
+  buses = [...byPlate.values()].filter(b => !b.GPSTime || Date.parse(b.GPSTime) > cutoff);
+  return err;
+}
+function drawBuses(){
+  busLayer.clearLayers();
+  const q = $('q').value.trim();
+  let n = 0;
+  for (const b of buses) {
+    const route = b.RouteName?.Zh_tw || '';
+    if (q && !route.includes(q)) continue;
+    n++;
+    const t = b.GPSTime ? new Date(b.GPSTime).toLocaleTimeString('zh-TW', {hour12:false}) : '';
+    L.circleMarker([b.BusPosition.PositionLat, b.BusPosition.PositionLon], {
+      renderer, radius: q ? 7 : 4, weight: 1, color:'#fff', fillColor:'#0d7680', fillOpacity:.9
+    }).bindPopup(`<b>${esc(route)}</b> ${b.Direction === 1 ? '返程' : '去程'}<br>車牌 ${esc(b.PlateNumb)}<br>時速 ${esc(b.Speed ?? '–')} 公里 · GPS ${esc(t)}`)
+      .addTo(busLayer);
+  }
+  $('nBus').textContent = n;
+}
+
+// ---------- 捷運：用到站倒數估算位置 ----------
+let mrt = null, trains = [];
+function km(a, b){
+  const R = 6371, r = Math.PI/180, dLat = (b.lat-a.lat)*r, dLon = (b.lon-a.lon)*r;
+  const h = Math.sin(dLat/2)**2 + Math.cos(a.lat*r)*Math.cos(b.lat*r)*Math.sin(dLon/2)**2;
+  return 2*R*Math.asin(Math.sqrt(h));
+}
+async function loadMrtStatic(){
+  const cached = store.get('mrt_static_v1');
+  if (cached && cached.t > Date.now() - 7*864e5) return cached;
+  const stations = {}, segs = {};
+  for (const op of METRO_OPS) {
+    const [st, s2s, sol] = await Promise.allSettled([
+      tdx(`/v2/Rail/Metro/Station/${op}?$select=StationID,StationName,StationPosition`),
+      tdx(`/v2/Rail/Metro/S2STravelTime/${op}`),
+      tdx(`/v2/Rail/Metro/StationOfLine/${op}`)
+    ]);
+    if (st.status !== 'fulfilled') { if (op === 'TRTC') throw st.reason; continue; }
+    for (const s of st.value) {
+      const p = s.StationPosition; if (!p) continue;
+      stations[s.StationID] = {id:s.StationID, name:s.StationName?.Zh_tw || s.StationID, lat:p.PositionLat, lon:p.PositionLon};
+    }
+    const add = (a, b, run, stop) => {
+      if (!stations[a] || !stations[b] || a === b) return;
+      for (const k of [a+'>'+b, b+'>'+a]) if (!segs[k] || (run && !segs[k].run)) segs[k] = {run: run||0, stop: stop||0};
+    };
+    if (s2s.status === 'fulfilled') for (const r of s2s.value) for (const t of (r.TravelTimes||[])) add(t.FromStationID, t.ToStationID, t.RunTime, t.StopTime);
+    // 沒有站間行駛時間時，用路線車站順序補線段
+    if (sol.status === 'fulfilled') for (const l of sol.value) {
+      const ss = (l.Stations||[]).slice().sort((a,b) => a.Sequence - b.Sequence);
+      for (let i = 1; i < ss.length; i++) {
+        const a = stations[ss[i-1].StationID], b = stations[ss[i].StationID];
+        if (a && b && km(a,b) < 3) add(a.id, b.id, 0, 0);
+      }
+    }
+  }
+  const d = {t:Date.now(), stations, segs};
+  if (Object.keys(segs).length) store.set('mrt_static_v1', d);
+  return d;
+}
+function drawMrtLines(){
+  mrtLineLayer.clearLayers();
+  const done = new Set();
+  for (const k in mrt.segs) {
+    const [a, b] = k.split('>'); const key = [a,b].sort().join('|');
+    if (done.has(key)) continue; done.add(key);
+    const A = mrt.stations[a], B = mrt.stations[b];
+    L.polyline([[A.lat,A.lon],[B.lat,B.lon]], {renderer, color: LINE_COLOR[lineOf(a)] || '#888', weight:4, opacity:.75, interactive:false}).addTo(mrtLineLayer);
+  }
+  for (const s of Object.values(mrt.stations)) {
+    L.circleMarker([s.lat, s.lon], {renderer, radius:3, weight:1.5, color: LINE_COLOR[lineOf(s.id)] || '#888', fillColor:'#fff', fillOpacity:1})
+      .bindPopup(`<b>${esc(s.name)}</b> ${esc(s.id)}`).addTo(mrtLineLayer);
+  }
+}
+function neighbors(id){
+  const out = [];
+  for (const k in mrt.segs) { const [a,b] = k.split('>'); if (a === id) out.push(b); }
+  return out;
+}
+const distCache = new Map();
+function distFrom(dest){
+  if (distCache.has(dest)) return distCache.get(dest);
+  const d = {[dest]:0}, queue = [dest];
+  while (queue.length) { const x = queue.shift(); for (const n of neighbors(x)) if (!(n in d)) { d[n] = d[x]+1; queue.push(n); } }
+  distCache.set(dest, d); return d;
+}
+async function loadTrains(){
+  const res = await Promise.allSettled(METRO_OPS.map(op => tdx(`/v2/Rail/Metro/LiveBoard/${op}`)));
+  if (res[0].status !== 'fulfilled') throw res[0].reason;
+  const boards = res.flatMap(r => r.status === 'fulfilled' ? r.value : []);
+  trains = [];
+  for (const b of boards) {
+    const S = mrt.stations[b.StationID]; if (!S) continue;
+    const m = Number(b.EstimateTime); if (!Number.isFinite(m) || m < 0) continue;
+    const dest = b.DestinationStationID;
+    const base = {line: lineOf(b.StationID) || b.LineID, head: b.TripHeadSign || b.DestinationStationName?.Zh_tw || '', station: S.name, m};
+    if (m === 0) { trains.push({...base, lat:S.lat, lon:S.lon}); continue; }
+    if (!dest || !mrt.stations[dest]) continue;
+    const dist = distFrom(dest); if (!(S.id in dist)) continue;
+    const prevs = neighbors(S.id).filter(n => dist[n] === dist[S.id] + 1);
+    if (prevs.length !== 1) continue; // 起點站或分岔處，無法判斷從哪邊來
+    const P = mrt.stations[prevs[0]];
+    const seg = mrt.segs[P.id + '>' + S.id];
+    const travel = (seg && seg.run) || km(P, S) / 0.6 * 60; // 沒資料時以約 36 公里/小時推算秒數
+    if (m*60 > travel + 45) continue; // 這班車還在更前面，會由前一站的看板算到
+    const f = Math.max(0, Math.min(1, 1 - m*60/travel));
+    trains.push({...base, lat: P.lat + (S.lat-P.lat)*f, lon: P.lon + (S.lon-P.lon)*f});
+  }
+}
+function drawTrains(){
+  trainLayer.clearLayers();
+  for (const t of trains) {
+    L.circleMarker([t.lat, t.lon], {renderer, radius:7, weight:2, color:'#fff', fillColor: LINE_COLOR[t.line] || '#555', fillOpacity:1})
+      .bindPopup(`<b>${esc(LINE_NAME[t.line] || t.line)}</b> 往 ${esc(t.head)}<br>${t.m === 0 ? '正在 ' + esc(t.station) + ' 進站' : '約 ' + t.m + ' 分鐘後到 ' + esc(t.station)}<br><small>位置由到站倒數估算</small>`)
+      .addTo(trainLayer);
+  }
+  $('nMrt').textContent = trains.length;
+}
+
+// ---------- 更新流程 ----------
+let busy = false, timer = null;
+function setStatus(msgs){
+  $('status').innerHTML = msgs.map(m => m.err ? `<span class="err">${esc(m.t)}</span>` : esc(m.t)).join(' · ');
+}
+async function refresh(){
+  if (busy) return; busy = true; $('refresh').disabled = true;
+  const msgs = [];
+  try {
+    const [b, t] = await Promise.allSettled([
+      $('showBus').checked ? loadBuses() : Promise.resolve(),
+      $('showMrt').checked ? (async () => { if (!mrt) { mrt = await loadMrtStatic(); drawMrtLines(); } await loadTrains(); })() : Promise.resolve()
+    ]);
+    if (b.status === 'rejected') msgs.push({t:'公車：' + b.reason.message, err:true}); else if (b.value) msgs.push({t:'部分公車資料讀不到：' + b.value.message, err:true});
+    if (t.status === 'rejected') msgs.push({t:'捷運：' + t.reason.message, err:true});
+    drawBuses(); drawTrains();
+    msgs.unshift({t:'更新於 ' + new Date().toLocaleTimeString('zh-TW', {hour12:false})});
+    if (!cred()) msgs.push({t:'未設定金鑰：只在按「更新」時讀取'});
+  } catch (e) {
+    msgs.push({t: e.message || String(e), err:true});
+  }
+  setStatus(msgs);
+  busy = false; $('refresh').disabled = false;
+}
+function schedule(){
+  clearInterval(timer);
+  if (cred()) timer = setInterval(() => { if (!document.hidden) refresh(); }, REFRESH_MS);
+}
+
+// ---------- 介面事件 ----------
+$('refresh').addEventListener('click', refresh);
+$('q').addEventListener('input', drawBuses);
+$('showBus').addEventListener('change', e => { e.target.checked ? (map.addLayer(busLayer), refresh()) : map.removeLayer(busLayer); });
+$('showMrt').addEventListener('change', e => {
+  for (const l of [mrtLineLayer, trainLayer]) e.target.checked ? map.addLayer(l) : map.removeLayer(l);
+  if (e.target.checked) refresh();
+});
+$('locate').addEventListener('click', () => map.locate({setView:true, maxZoom:16}));
+let me = null;
+map.on('locationfound', e => { if (me) me.remove(); me = L.circleMarker(e.latlng, {radius:8, color:'#fff', weight:3, fillColor:'#2a6df4', fillOpacity:1}).addTo(map); });
+map.on('locationerror', () => setStatus([{t:'抓不到你的位置，請允許瀏覽器使用定位', err:true}]));
+const sheet = $('sheet');
+$('gear').addEventListener('click', () => { const c = cred() || {}; $('cid').value = c.id || ''; $('csec').value = c.secret || ''; sheet.classList.add('on'); $('cid').focus(); });
+$('closeSheet').addEventListener('click', () => sheet.classList.remove('on'));
+$('saveKey').addEventListener('click', () => {
+  const id = $('cid').value.trim(), secret = $('csec').value.trim();
+  if (!id || !secret) return;
+  store.set('tdx_cred', {id, secret}); store.del('tdx_token');
+  sheet.classList.remove('on'); schedule(); refresh();
+});
+$('clearKey').addEventListener('click', () => {
+  store.del('tdx_cred'); store.del('tdx_token'); $('cid').value = ''; $('csec').value = '';
+  sheet.classList.remove('on'); schedule(); setStatus([{t:'已清除金鑰'}]);
+});
+document.addEventListener('visibilitychange', () => { if (!document.hidden && cred()) refresh(); });
+
+schedule();
+refresh();
+}
+</script>
+</body>
+</html>
