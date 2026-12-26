@@ -168,12 +168,30 @@ async function getToken(){
   store.set('tdx_token', {v:j.access_token, exp:Date.now() + (j.expires_in||86400)*1000});
   return j.access_token;
 }
+// 同時最多 2 個請求、間隔 300 毫秒；遇到 429（太頻繁）會等一下再試，最多 3 次
+let active = 0, lastStart = 0; const waiting = [];
+function slot(){ return new Promise(res => { waiting.push(res); pump(); }); }
+function pump(){
+  if (!waiting.length || active >= 2) return;
+  const wait = Math.max(0, lastStart + 300 - performance.now());
+  if (wait) { clearTimeout(pump.t); pump.t = setTimeout(pump, wait); return; }
+  active++; lastStart = performance.now(); waiting.shift()(); pump();
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function tdx(path){
+  for (let i = 0; ; i++) {
+    await slot();
+    try { return await tdxOnce(path); }
+    catch (e) { if (!e.rate || i >= 2) throw e; await sleep(1500 * (i + 1)); }
+    finally { active--; pump(); }
+  }
+}
+async function tdxOnce(path){
   const tk = await getToken();
   const url = API + path + (path.includes('?') ? '&' : '?') + '$format=JSON';
   const r = await fetch(url, {headers: tk ? {authorization:'Bearer ' + tk} : {}});
   if (r.status === 401) { store.del('tdx_token'); throw new Error('金鑰無效或過期'); }
-  if (r.status === 429) throw new Error(tk ? '超過 TDX 呼叫次數上限，稍後再試' : '沒有金鑰的免費次數用完了，請到「金鑰設定」加入 TDX 金鑰');
+  if (r.status === 429) throw Object.assign(new Error(tk ? 'TDX 說請求太頻繁，稍後會再試' : '沒有金鑰時 TDX 限制很嚴，請到「金鑰設定」加入金鑰'), {rate:true});
   if (!r.ok) throw new Error('TDX 回應 ' + r.status);
   return r.json();
 }
@@ -219,11 +237,12 @@ async function loadMrtStatic(){
   if (cached && cached.t > Date.now() - 7*864e5) return cached;
   const stations = {}, segs = {};
   for (const op of METRO_OPS) {
-    const [st, s2s, sol] = await Promise.allSettled([
+    const [st, s2s] = await Promise.allSettled([
       tdx(`/v2/Rail/Metro/Station/${op}?$select=StationID,StationName,StationPosition`),
-      tdx(`/v2/Rail/Metro/S2STravelTime/${op}`),
-      tdx(`/v2/Rail/Metro/StationOfLine/${op}`)
+      tdx(`/v2/Rail/Metro/S2STravelTime/${op}`)
     ]);
+    const noS2S = s2s.status !== 'fulfilled' || !s2s.value.length;
+    const sol = noS2S && st.status === 'fulfilled' ? (await Promise.allSettled([tdx(`/v2/Rail/Metro/StationOfLine/${op}`)]))[0] : {status:'skipped'};
     if (st.status !== 'fulfilled') { if (op === 'TRTC') throw st.reason; continue; }
     for (const s of st.value) {
       const p = s.StationPosition; if (!p) continue;
@@ -403,9 +422,10 @@ const hexRgb = h => [1,3,5].map(i => parseInt(h.slice(i, i+2), 16) / 255);
 const busLayerGL = pointLayer('buses-gl', 0), trainLayerGL = pointLayer('trains-gl', 1);
 
 async function initMap(){
+  if (!window.maplibregl) throw new Error('地圖程式庫載不進來，請檢查網路後重新整理');
   const style = await loadStyle();
   const hasGlyphs = !!style.glyphs;
-  map = window.__map = new maplibregl.Map({container:'map', style, center:[121.53, 25.045], zoom:12, maxPitch:70, fadeDuration:0,
+  map = window.__map = new maplibregl.Map({container:'map', style, failIfMajorPerformanceCaveat:false, center:[121.53, 25.045], zoom:12, maxPitch:70, fadeDuration:0,
     attributionControl:{compact:true, customAttribution:'資料：交通部 TDX'}});
   map.on('load', () => {
     const st = map.getStyle();
@@ -657,7 +677,7 @@ function showKey(){
 }
 
 // ===================== 更新流程 =====================
-let busy = false, timer = null, lastOk = 0;
+let busy = false, timer = null, lastOk = 0, mapError = '';
 function setLive(state, text){ $('live').className = state; $('liveText').textContent = text; }
 function showMsg(t){ $('msg').textContent = t || ''; $('msg').classList.toggle('show', !!t); }
 async function refresh(){
@@ -678,6 +698,7 @@ async function refresh(){
   } catch (e) { errs.push(e.message || String(e)); }
   const time = new Date().toLocaleTimeString('zh-TW', {hour12:false, hour:'2-digit', minute:'2-digit'});
   if (errs.length && !lastOk) setLive('err', '讀取失敗'); else setLive(cred() ? 'on' : '', time);
+  if (mapError) errs.unshift(mapError);
   showMsg(errs.length ? errs.join('；') : (!cred() ? '還沒設定 TDX 金鑰：現在只在你點右上角的時間時更新，而且次數有限。到「金鑰設定」加入金鑰後會每 30 秒自動更新。' : ''));
   busy = false;
 }
@@ -708,7 +729,7 @@ $('sheetBody').addEventListener('click', e => { const b = e.target.closest('[dat
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden && cred() && Date.now() - lastOk > REFRESH_MS) refresh(); });
 
-initMap();
+initMap().catch(e => { mapError = '地圖無法顯示：' + (/webgl/i.test(e.message) ? '這個瀏覽器不支援 WebGL，請用新版 Chrome 開啟' : e.message); showMsg(mapError); });
 schedule();
 refresh();
 }
