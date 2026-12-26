@@ -329,6 +329,7 @@ async function loadTrains(){
   // 實測有些列是 5～10 分鐘前的舊資料（顯示 0 分＝進站），會變成停在站上的假列車，超過 3 分鐘的就不用
   boards = res.flatMap(r => r.status === 'fulfilled' ? r.value : []).filter(b => {
     const t = Date.parse(b.SrcUpdateTime || b.UpdateTime || ''); return !Number.isFinite(t) || now - t < 3*60000; });
+  // 每一列看板換算成「這班車到終點的時間」的可能範圍（倒數只到分鐘，所以是一段 1 分鐘寬的範圍）
   const cands = [];
   for (const b of boards) {
     const S = mrt.stations[b.StationID], dest = b.DestinationStationID; if (!S || !mrt.stations[dest]) continue;
@@ -336,27 +337,42 @@ async function loadTrains(){
     const d = distFrom(dest); if (!(S.id in d)) continue;
     const prevs = neighbors(S.id).filter(x => d[x] === d[S.id] + 1), prev = prevs.length === 1 ? prevs[0] : null;
     const src = Date.parse(b.SrcUpdateTime || b.UpdateTime || ''), age = Number.isFinite(src) ? Math.max(0, (now - src) / 1000) : 0;
-    const rem = (m > 0 ? m * 60 + 20 : 0) - age; // 「m 分」大約是 m 分到 m 分多；0 分代表進站中
-    if (prev ? rem > runSec(prev, S.id) + 60 : rem > 60) continue; // 這班車還在更遠的地方，交給前面的站算
-    const path = [S.id]; let tDest = rem;
-    for (let x = S.id; x !== dest; ) { const n = nextToward(x, dest); if (!n) break; tDest += dwellSec(x, n) + runSec(x, n); path.push(n); x = n; }
-    cands.push({line: lineOf(S.id) || b.LineID, head: b.TripHeadSign || b.DestinationStationName?.Zh_tw || '', dest, station: S.name, m, age,
-      prev, path, tA: now + rem * 1000, t0: now, tDest: now + tDest * 1000, absRem: Math.abs(rem)});
+    // 「m 分」視為 m-0.5～m+0.5 分（用文湖線真實資料比對，這樣前後兩次最一致）；0 分＝進站中或停在月台
+    let lo, hi; if (m > 0) { lo = m * 60 - 30 - age; hi = lo + 60; } else { lo = -age - 25; hi = -age + 20; }
+    if (prev ? lo > runSec(prev, S.id) + 60 : lo > 60) continue; // 這班車還在更遠的地方，交給前面的站算
+    const path = [S.id]; let toDest = 0;
+    for (let x = S.id; x !== dest; ) { const n = nextToward(x, dest); if (!n) break; toDest += dwellSec(x, n) + runSec(x, n); path.push(n); x = n; }
+    cands.push({line: lineOf(S.id) || b.LineID, head: b.TripHeadSign || b.DestinationStationName?.Zh_tw || '', dest, station: S.name, m,
+      prev, path, toDest, lo: now + (lo + toDest) * 1000, hi: now + (hi + toDest) * 1000, t0: now});
   }
-  // 合併同一班車：同終點、到終點時間差不到 50 秒，留下離錨點最近的那筆
-  cands.sort((a, b) => a.absRem - b.absRem);
-  const kept = [];
-  for (const c of cands) if (!kept.some(k => k.dest === c.dest && Math.abs(k.tDest - c.tDest) < 50000)) kept.push(c);
-  // 接上一輪的同一班車（同終點、到終點時間最接近），畫面從它目前的位置滑過去
-  const prevList = trains.slice();
-  for (const c of kept) {
-    let best = null, bd = 120000;
-    for (const t of prevList) { if (t.used || t.dest !== c.dest) continue; const dd = Math.abs(t.tDest - c.tDest); if (dd < bd) { bd = dd; best = t; } }
-    if (best) best.used = true;
-    const cur = best ? curMerc(best) : null, pos = trainPos(c, now);
-    c.key = (best && best.key) || (c.dest + ':' + c.tDest);
-    c.mf = c.mt = cur || pos.p; c.vx = c.vy = c.cap = 0; // 先停在畫面上的位置，下一次每秒更新時再慢慢補到新位置 c.az = pos.az; c.fresh = !!cur; c.tt0 = performance.now(); c.dur = 0;
+  // 同一班車常出現在好幾站的看板上：範圍重疊的合併成一班，取交集，範圍會變窄、比單看一站準
+  cands.sort((a, b) => (a.lo + a.hi) - (b.lo + b.hi));
+  const groups = [];
+  for (const c of cands) {
+    const g = groups.findLast(g => g.dest === c.dest);
+    if (g && c.lo < g.hi + 10000 && c.hi > g.lo - 10000) {
+      g.lo = Math.max(g.lo, c.lo); g.hi = Math.min(g.hi, c.hi); if (g.lo > g.hi) g.lo = g.hi = (g.lo + g.hi) / 2;
+      if (Math.abs((c.lo + c.hi) / 2 - c.toDest * 1000 - now) < Math.abs((g.rep.lo + g.rep.hi) / 2 - g.rep.toDest * 1000 - now)) g.rep = c; // 用離錨點最近的那站排時刻
+    } else groups.push({dest: c.dest, lo: c.lo, hi: c.hi, rep: c});
+  }
+  // 跟上一輪的同一班車合併：上一輪的範圍隨時間放寬一點，跟這輪重疊就取交集，不要每次整個重來
+  const prevList = trains.slice(), kept = [];
+  for (const g of groups) {
+    let best = null, bd = Infinity;
+    for (const t of prevList) {
+      if (t.used || t.dest !== g.dest) continue;
+      const grow = (now - t.t0) / 60000 * 10000; // 每過 1 分鐘放寬 ±10 秒
+      const lo = t.lo - grow, hi = t.hi + grow;
+      if (g.lo < hi && g.hi > lo) { const dd = Math.abs((lo + hi) - (g.lo + g.hi)); if (dd < bd) { bd = dd; best = {t, lo, hi}; } }
+    }
+    if (best) { best.t.used = true; const lo = Math.max(g.lo, best.lo), hi = Math.min(g.hi, best.hi); if (lo <= hi) { g.lo = lo; g.hi = hi; } }
+    const r = g.rep, mid = (g.lo + g.hi) / 2;
+    const c = {...r, lo: g.lo, hi: g.hi, tDest: mid, tA: mid - r.toDest * 1000, t0: now};
+    const cur = best ? curMerc(best.t) : null, pos = trainPos(c, now);
+    c.key = (best && best.t.key) || (c.dest + ':' + mid);
+    c.mf = c.mt = cur || pos.p; c.vx = c.vy = c.cap = 0; c.az = pos.az; c.fresh = !!cur; c.tt0 = performance.now(); c.dur = 0;
     [c.lon, c.lat] = unmerc(...pos.p);
+    kept.push(c);
   }
   trains = kept;
 }
