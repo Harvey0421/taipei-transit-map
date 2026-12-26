@@ -219,9 +219,11 @@ async function loadBuses(){
     if (b.GPSTime && Date.parse(b.GPSTime) < cutoff) continue;
     const plate = String(b.PlateNumb || ''), lat = b.BusPosition.PositionLat, lon = b.BusPosition.PositionLon;
     let o = busByPlate.get(plate);
-    if (!o) { o = {plate, fx:lon, fy:lat}; busByPlate.set(plate, o); }
-    else { const k = ease(); o.fx += (o.lon - o.fx) * k; o.fy += (o.lat - o.fy) * k; }
-    Object.assign(o, {route:b.RouteName?.Zh_tw || '', dir:b.Direction, speed:b.Speed, az:Number(b.Azimuth) || 0, time:b.GPSTime, lat, lon});
+    if (!o) { o = {plate}; busByPlate.set(plate, o); o.mf = merc(lon, lat); }
+    else o.mf = curMerc(o);
+    Object.assign(o, {route:b.RouteName?.Zh_tw || '', dir:b.Direction, speed:b.Speed, az:Number(b.Azimuth) || 0, time:b.GPSTime, lat, lon, mt:merc(lon, lat)});
+    const mps = Number(b.Speed) >= 3 ? Number(b.Speed) / 3.6 * SPEED_FACTOR : 0; // 幾乎沒在動的車就不推算
+    [o.vx, o.vy] = velocity(lat, mps, o.az); o.cap = EXTRAP_S;
     next.push(o);
   }
   const keep = new Set(next.map(o => o.plate));
@@ -308,8 +310,15 @@ async function loadTrains(){
     let old = null, best = 1.5;
     for (const t of prevByDest.get(dest) || []) { if (t.used) continue; const d = km({lat, lon}, {lat:t.lat, lon:t.lon}); if (d < best) { best = d; old = t; } }
     if (old) old.used = true;
+    // 往下一站移動，剩下的時間用到站倒數（以分鐘為單位，所以抓保守一點），到站就停
+    let vx = 0, vy = 0, cap = 0;
+    if (m > 0 && P) {
+      const seg = mrt.segs[P.id + '>' + S.id], travel = (seg && seg.run) || km(P, S) / 0.6 * 60;
+      const rem = Math.max(20, Math.min(m * 60, travel)), a = merc(lon, lat), z = merc(S.lon, S.lat);
+      vx = (z[0] - a[0]) / rem; vy = (z[1] - a[1]) / rem; cap = rem;
+    }
     next.push({...base, key: S.id + '>' + (dest || ''), lat, lon, az: P ? bearing(P, S) : 0,
-      fx: old ? old.lon : lon, fy: old ? old.lat : lat});
+      mf: old ? curMerc(old) : merc(lon, lat), mt: merc(lon, lat), vx, vy, cap});
   }
   trains = next;
 }
@@ -373,11 +382,23 @@ function box(lat, lon, az, s){
 // ---- 自訂 WebGL 圖層：車輛位置的補間動畫直接在 GPU 算，不必每格重送資料 ----
 const ORIGIN = merc(121.53, 25.045);
 function merc(lon, lat){ const s = Math.sin(lat*Math.PI/180); return [(lon+180)/360, .5 - Math.log((1+s)/(1-s))/(4*Math.PI)]; }
+function unmerc(x, y){ return [x*360 - 180, Math.atan(Math.sinh(Math.PI*(1 - 2*y))) * 180/Math.PI]; }
+// 移動模型：畫面位置 = 從舊位置滑到新位置（補間）＋ 照估算速度往前推（最多推 EXTRAP_S 秒）
+const EXTRAP_S = 30, SPEED_FACTOR = .7; // 估算時用最後時速的七成，路口停等時比較不會跑過頭
 let tweenT0 = 0, tweenDur = 0;
 const ease = () => { if (!tweenDur) return 1; const k = Math.min(1, (performance.now() - tweenT0) / tweenDur); return 1 - (1 - k) ** 3; };
-const VS = `attribute vec2 a_from; attribute vec2 a_to; attribute vec4 a_color; attribute float a_size;
-uniform mat4 u_matrix; uniform float u_t; uniform float u_px; varying vec4 v_color; varying float v_px;
-void main(){ vec2 p = mix(a_from, a_to, u_t); gl_Position = u_matrix * vec4(p, 0.0, 1.0); gl_PointSize = a_size * u_px; v_color = a_color; v_px = gl_PointSize; }`;
+const elapsed = () => (performance.now() - tweenT0) / 1000;
+function curMerc(v){
+  if (!v.mt) return merc(v.lon, v.lat);
+  const k = ease(), s = Math.min(elapsed(), v.cap || 0);
+  return [v.mf[0] + (v.mt[0] - v.mf[0]) * k + v.vx * s, v.mf[1] + (v.mt[1] - v.mf[1]) * k + v.vy * s];
+}
+const curLL = v => unmerc(...curMerc(v));
+// 公尺/秒 + 方位角 → 墨卡托座標/秒
+function velocity(lat, mps, azDeg){ const C = 40075016.686 * Math.cos(lat*Math.PI/180), a = azDeg*Math.PI/180; return [mps*Math.sin(a)/C, -mps*Math.cos(a)/C]; }
+const VS = `attribute vec2 a_from; attribute vec2 a_to; attribute vec4 a_color; attribute float a_size; attribute vec2 a_vel; attribute float a_cap;
+uniform mat4 u_matrix; uniform float u_t; uniform float u_s; uniform float u_px; varying vec4 v_color; varying float v_px;
+void main(){ vec2 p = mix(a_from, a_to, u_t) + a_vel * min(u_s, a_cap); gl_Position = u_matrix * vec4(p, 0.0, 1.0); gl_PointSize = a_size * u_px; v_color = a_color; v_px = gl_PointSize; }`;
 const FS = `precision mediump float; varying vec4 v_color; varying float v_px; uniform float u_ring;
 void main(){ vec2 c = gl_PointCoord * 2.0 - 1.0; float d = length(c); if (d > 1.0) discard;
   float aa = 2.5 / max(v_px, 1.0), core = 0.46;
@@ -394,26 +415,28 @@ function pointLayer(id, ring){
     onAdd(m, gl){
       const sh = (t, src) => { const o = gl.createShader(t); gl.shaderSource(o, src); gl.compileShader(o); return o; };
       prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(prog);
-      for (const a of ['a_from','a_to','a_color','a_size']) loc[a] = gl.getAttribLocation(prog, a);
-      for (const u of ['u_matrix','u_t','u_px','u_ring']) loc[u] = gl.getUniformLocation(prog, u);
+      for (const a of ['a_from','a_to','a_color','a_size','a_vel','a_cap']) loc[a] = gl.getAttribLocation(prog, a);
+      for (const u of ['u_matrix','u_t','u_s','u_px','u_ring']) loc[u] = gl.getUniformLocation(prog, u);
       buf = gl.createBuffer();
     },
     set(data){ pending = data; if (map) map.triggerRepaint(); },
     render(gl, m){
-      if (pending) { gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, pending, gl.DYNAMIC_DRAW); n = pending.length / 9; pending = null; }
+      if (pending) { gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, pending, gl.DYNAMIC_DRAW); n = pending.length / 12; pending = null; }
       if (!n || (is3d && map.getZoom() >= 13)) return; // 3D 近看時改用立體方塊
       const mm = Array.from(m); for (let i = 0; i < 4; i++) mm[12+i] = m[i]*ORIGIN[0] + m[4+i]*ORIGIN[1] + m[12+i];
       const z = map.getZoom(), px = Math.min(36, Math.max(5.5, 6 * Math.pow(2, (z - 12) * .5))) * devicePixelRatio;
       gl.useProgram(prog); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-      const F = 4, st = 9 * F;
+      const F = 4, st = 12 * F;
       gl.enableVertexAttribArray(loc.a_from); gl.vertexAttribPointer(loc.a_from, 2, gl.FLOAT, false, st, 0);
       gl.enableVertexAttribArray(loc.a_to); gl.vertexAttribPointer(loc.a_to, 2, gl.FLOAT, false, st, 2*F);
       gl.enableVertexAttribArray(loc.a_color); gl.vertexAttribPointer(loc.a_color, 4, gl.FLOAT, false, st, 4*F);
       gl.enableVertexAttribArray(loc.a_size); gl.vertexAttribPointer(loc.a_size, 1, gl.FLOAT, false, st, 8*F);
-      gl.uniformMatrix4fv(loc.u_matrix, false, mm); gl.uniform1f(loc.u_t, ease()); gl.uniform1f(loc.u_px, px); gl.uniform1f(loc.u_ring, ring);
+      gl.enableVertexAttribArray(loc.a_vel); gl.vertexAttribPointer(loc.a_vel, 2, gl.FLOAT, false, st, 9*F);
+      gl.enableVertexAttribArray(loc.a_cap); gl.vertexAttribPointer(loc.a_cap, 1, gl.FLOAT, false, st, 11*F);
+      gl.uniformMatrix4fv(loc.u_matrix, false, mm); gl.uniform1f(loc.u_t, ease()); gl.uniform1f(loc.u_s, elapsed()); gl.uniform1f(loc.u_px, px); gl.uniform1f(loc.u_ring, ring);
       gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       gl.drawArrays(gl.POINTS, 0, n);
-      for (const a of ['a_from','a_to','a_color','a_size']) gl.disableVertexAttribArray(loc[a]);
+      for (const a of ['a_from','a_to','a_color','a_size','a_vel','a_cap']) gl.disableVertexAttribArray(loc[a]);
       if (ease() < 1) map.triggerRepaint();
     }
   };
@@ -456,8 +479,8 @@ async function initMap(){
 
     // 點擊：用較大的範圍找車，手指比較好點
     map.on('click', e => {
-      const nearest = (list, maxPx) => { let best = null, bd = maxPx * maxPx; const k = ease();
-        for (const v of list) { const p = map.project([v.fx + (v.lon - v.fx) * k, v.fy + (v.lat - v.fy) * k]); const d = (p.x - e.point.x) ** 2 + (p.y - e.point.y) ** 2; if (d < bd) { bd = d; best = v; } }
+      const nearest = (list, maxPx) => { let best = null, bd = maxPx * maxPx;
+        for (const v of list) { const p = map.project(curLL(v)); const d = (p.x - e.point.x) ** 2 + (p.y - e.point.y) ** 2; if (d < bd) { bd = d; best = v; } }
         return best; };
       const t = layerOn.mrt && nearest(trains, 20), b = !t && layerOn.bus && nearest(visible(), 16);
       const s = !t && !b && map.queryRenderedFeatures([[e.point.x-12, e.point.y-12], [e.point.x+12, e.point.y+12]], {layers:['mrt-stations']})[0];
@@ -467,6 +490,7 @@ async function initMap(){
       else if (sheetKind && sheetKind !== 'key') closeSheet();
     });
     map.on('moveend', () => { if (ease() >= 1) afterTween(); });
+    map.on('zoomend', tick);
     ready = true;
     applyLayers();
     if (mrt) drawMrtLines();
@@ -483,20 +507,22 @@ function matches(b, q){
   return !q || b.route.includes(q) || b.plate.includes(q.toUpperCase());
 }
 function visible(){ const q = query(); return layerOn.bus ? buses.filter(b => matches(b, q)) : []; }
-// 把車輛資料寫進 GPU 緩衝區；anim 為 true 時從上一個位置滑到新位置
+// 把車輛資料寫進 GPU 緩衝區。anim：新資料到了，從畫面上的位置滑到新位置；否則（例如換了篩選）原地接著走
 function pushFrame(anim){
   const q = query(), vb = visible(), vt = layerOn.mrt ? trains : [];
   $('nBus').textContent = vb.length.toLocaleString(); $('nMrt').textContent = vt.length;
   const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
   const dur = anim && !reduce && !document.hidden ? TWEEN_MS : 0;
-  if (!anim) { const k = ease(); for (const v of buses.concat(trains)) { v.fx = v.fx + (v.lon - v.fx) * k; v.fy = v.fy + (v.lat - v.fy) * k; } }
+  if (!anim) { const sNow = elapsed(); for (const v of buses.concat(trains)) { if (!v.mt) continue; const p = curMerc(v); v.mf = p; v.mt = p; v.cap = Math.max(0, (v.cap || 0) - sNow); } }
   const pack = (list, color, size) => {
-    const a = new Float32Array(list.length * 9); let i = 0;
+    const a = new Float32Array(list.length * 12); let i = 0;
     for (const v of list) {
-      if (!dur || Math.abs(v.fx - v.lon) > .02 || Math.abs(v.fy - v.lat) > .02) { v.fx = v.lon; v.fy = v.lat; } // 跳太遠（約 2 公里）就直接到位
-      const f = merc(v.fx, v.fy), t = merc(v.lon, v.lat), c = color(v);
-      a[i++] = f[0] - ORIGIN[0]; a[i++] = f[1] - ORIGIN[1]; a[i++] = t[0] - ORIGIN[0]; a[i++] = t[1] - ORIGIN[1];
+      if (!v.mt) { v.mt = merc(v.lon, v.lat); v.mf = v.mt; v.vx = v.vy = v.cap = 0; }
+      if (!dur || Math.abs(v.mf[0] - v.mt[0]) > 6e-5 || Math.abs(v.mf[1] - v.mt[1]) > 6e-5) v.mf = v.mt; // 跳太遠（約 2 公里）就直接到位
+      const c = color(v);
+      a[i++] = v.mf[0] - ORIGIN[0]; a[i++] = v.mf[1] - ORIGIN[1]; a[i++] = v.mt[0] - ORIGIN[0]; a[i++] = v.mt[1] - ORIGIN[1];
       a[i++] = c[0]; a[i++] = c[1]; a[i++] = c[2]; a[i++] = 1; a[i++] = size;
+      a[i++] = reduce ? 0 : v.vx || 0; a[i++] = reduce ? 0 : v.vy || 0; a[i++] = v.cap || 0;
     }
     return a;
   };
@@ -506,22 +532,35 @@ function pushFrame(anim){
   tweenT0 = performance.now(); tweenDur = dur;
   clearTimeout(pushFrame.t); pushFrame.t = setTimeout(afterTween, dur + 50);
   if (!dur) afterTween();
+  tick();
 }
-// 動畫結束後才更新標籤、選取框和 3D 方塊（這些不需要每格更新）
-function afterTween(){
+// 推算期間的重畫節奏：依縮放程度決定，遠看時車子每秒只移動不到 1 像素，就不必每秒重畫 60 次
+let tickT = 0, lastBoxes = 0;
+function tick(){
+  clearTimeout(tickT);
+  if (!ready || document.hidden || elapsed() > EXTRAP_S + 1) return;
+  const z = map.getZoom(), mpp = 40075016 * Math.cos(map.getCenter().lat*Math.PI/180) / (512 * 2 ** z);
+  const fps = Math.max(1, Math.min(30, 2 * 12 / mpp)); // 以時速約 40 公里的車、每格移動半像素為準
+  map.triggerRepaint();
+  if (ease() >= 1) { updateMoving(); }
+  tickT = setTimeout(tick, 1000 / fps);
+}
+// 標籤、選取框和 3D 方塊跟著推算位置移動（只處理畫面內的車）
+function updateMoving(){
   if (!ready) return;
-  for (const v of buses.concat(trains)) { v.fx = v.lon; v.fy = v.lat; }
-  const z = map.getZoom();
-  src('buses').setData({type:'FeatureCollection', features: z >= 15 ? visible().filter(b => map.getBounds().contains([b.lon, b.lat])).map(b => ({type:'Feature', properties:{route:b.route}, geometry:{type:'Point', coordinates:[b.lon, b.lat]}})) : []});
-  setSel(); drawBoxes();
+  const z = map.getZoom(), bb = map.getBounds();
+  src('buses').setData({type:'FeatureCollection', features: z >= 15 ? visible().map(b => [b, curLL(b)]).filter(([, p]) => bb.contains(p)).map(([b, p]) => ({type:'Feature', properties:{route:b.route}, geometry:{type:'Point', coordinates:p}})) : []});
+  setSel();
+  if (is3d && performance.now() - lastBoxes > 500) { lastBoxes = performance.now(); drawBoxes(); }
 }
+function afterTween(){ if (!ready) return; updateMoving(); drawBoxes(); }
 function animate(){ pushFrame(true); }
 function drawBoxes(){
   if (!ready) return;
   if (!is3d || map.getZoom() < 13) { src('vehBoxes').setData(empty()); return; }
   const bb = map.getBounds(), feats = [], q = query();
-  if (layerOn.bus) for (const b of buses) if (matches(b, q) && bb.contains([b.lon, b.lat])) feats.push({type:'Feature', properties:{color:BUS_COLOR, h:SIZE.bus.h, b:0}, geometry:box(b.lat, b.lon, b.az, SIZE.bus)});
-  if (layerOn.mrt) for (const t of trains) if (bb.contains([t.lon, t.lat])) feats.push({type:'Feature', properties:{color:LINE_COLOR[t.line] || '#888', h:SIZE.train.h + 8, b:8}, geometry:box(t.lat, t.lon, t.az, SIZE.train)});
+  if (layerOn.bus) for (const b of buses) { if (!matches(b, q)) continue; const [lo, la] = curLL(b); if (bb.contains([lo, la])) feats.push({type:'Feature', properties:{color:BUS_COLOR, h:SIZE.bus.h, b:0}, geometry:box(la, lo, b.az, SIZE.bus)}); }
+  if (layerOn.mrt) for (const t of trains) { const [lo, la] = curLL(t); if (bb.contains([lo, la])) feats.push({type:'Feature', properties:{color:LINE_COLOR[t.line] || '#888', h:SIZE.train.h + 8, b:8}, geometry:box(la, lo, t.az, SIZE.train)}); }
   src('vehBoxes').setData({type:'FeatureCollection', features:feats});
 }
 function drawMrtLines(){
@@ -564,9 +603,9 @@ function closeSheet(){
 }
 function setSel(){
   const v = selected?.kind === 'bus' ? busByPlate.get(selected.id) : selected?.kind === 'train' ? trains.find(t => t.key === selected.id) : null;
-  if (ready) src('sel').setData(v ? {type:'FeatureCollection', features:[{type:'Feature', properties:{}, geometry:{type:'Point', coordinates:[v.lon, v.lat]}}]} : empty());
+  if (ready) src('sel').setData(v ? {type:'FeatureCollection', features:[{type:'Feature', properties:{}, geometry:{type:'Point', coordinates:curLL(v)}}]} : empty());
 }
-function fly(p, z){ if (ready) map.flyTo({center:[p.lon, p.lat], zoom:Math.max(map.getZoom(), z || 15.5), padding: innerWidth >= 900 ? {left:420} : {bottom: innerHeight*0.4}, duration:900}); }
+function fly(p, z){ if (ready) map.flyTo({center: p.mt ? curLL(p) : [p.lon, p.lat], zoom:Math.max(map.getZoom(), z || 15.5), padding: innerWidth >= 900 ? {left:420} : {bottom: innerHeight*0.4}, duration:900}); }
 function showBus(b){
   if (!b) return;
   selected = {kind:'bus', id:b.plate}; setSel();
@@ -727,7 +766,7 @@ $('sheetBody').addEventListener('click', e => { const b = e.target.closest('[dat
   const end = e => { if (y0 === null) return; const dy = e.clientY - y0; y0 = null; sh.style.transition = ''; sh.style.transform = ''; if (dy > 80) closeSheet(); };
   g.addEventListener('pointerup', end); g.addEventListener('pointercancel', end);
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden && cred() && Date.now() - lastOk > REFRESH_MS) refresh(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) return; if (cred() && Date.now() - lastOk > REFRESH_MS) refresh(); else tick(); });
 
 initMap().catch(e => { mapError = '地圖無法顯示：' + (/webgl/i.test(e.message) ? '這個瀏覽器不支援 WebGL，請用新版 Chrome 開啟' : e.message); showMsg(mapError); });
 schedule();
