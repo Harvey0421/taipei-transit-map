@@ -103,6 +103,7 @@ body.sheet-open #fabs{bottom:calc(var(--sheet-h,0px) + 12px)}
   <div id="chips">
     <button id="chipBus" class="chip glass on" aria-pressed="true"><span class="sw" style="background:var(--bus)"></span>公車 <b id="nBus">–</b></button>
     <button id="chipMrt" class="chip glass on" aria-pressed="true"><span class="sw" style="background:linear-gradient(90deg,#ff2d55,#1e90ff,#16c172)"></span>捷運 <b id="nMrt">–</b></button>
+    <button id="chipEst" class="chip glass on" aria-pressed="true">推算移動</button>
     <button id="chipKey" class="chip glass">金鑰設定</button>
   </div>
   <div id="msg" class="glass" role="status"></div>
@@ -126,7 +127,7 @@ body.sheet-open #fabs{bottom:calc(var(--sheet-h,0px) + 12px)}
 const API = 'https://tdx.transportdata.tw/api/basic';
 const TOKEN_URL = 'https://tdx.transportdata.tw/auth/realms/TDXConnect/protocol/openid-connect/token';
 const BASE_STYLE = 'https://tiles.openfreemap.org/styles/positron';
-const REFRESH_MS = 30000;
+const REFRESH_MS = 12000; // 有金鑰時每 12 秒讀一次（一分鐘五次），公車和捷運都是
 const METRO_OPS = ['TRTC', 'NTMC']; // 台北捷運、新北捷運（環狀線、淡海輕軌、安坑輕軌）
 const LINE_COLOR = {BL:'#1e90ff', BR:'#d39a4a', R:'#ff2d55', G:'#16c172', O:'#ffb627', Y:'#ffe14d', V:'#e0c040', K:'#c2a383'};
 const LINE_NAME = {BL:'板南線', BR:'文湖線', R:'淡水信義線', G:'松山新店線', O:'中和新蘆線', Y:'環狀線', V:'淡海輕軌', K:'安坑輕軌'};
@@ -221,16 +222,23 @@ async function loadBuses(){
     if (gps < cutoff) continue;
     const plate = String(b.PlateNumb || '');
     let o = busByPlate.get(plate);
-    if (o && o.gps && gps < o.gps) { next.push(o); continue; } // 比畫面上那筆還舊的回報不採用，免得往回跳
+    if (o && o.gps && gps <= o.gps) { next.push(o); continue; } // 同一筆或更舊的回報不重算，車子照原本的推算繼續走，免得往回跳
     const lat = b.BusPosition.PositionLat, lon = b.BusPosition.PositionLon;
     if (!o) { o = {plate}; busByPlate.set(plate, o); }
-    const mps = Number(b.Speed) >= 3 ? Number(b.Speed) / 3.6 * SPEED_FACTOR : 0; // 幾乎沒在動的車就不推算
-    const az = Number(b.Azimuth) || 0, [vx, vy] = velocity(lat, mps, az);
+    const az = Number(b.Azimuth) || 0, base0 = merc(lon, lat);
+    // 速度用「上一筆到這一筆實際走了多遠」，不用回報的瞬間時速：實測同一台車 20 秒內瞬間時速會從 41 掉到 0
+    let vx = 0, vy = 0;
+    const isNew = !o.gps || gps > o.gps;
+    if (isNew && o.base && o.gps) {
+      const dt = (gps - o.gps) / 1000, dx = base0[0] - o.base[0], dy = base0[1] - o.base[1], dm = Math.hypot(dx, dy) * C_M;
+      if (dt >= 5 && dt <= 120 && dm >= 15 && dm / dt < 25 && Number(b.Speed) >= 3) { vx = dx / dt * .85; vy = dy / dt * .85; }
+    } else if (!isNew) { vx = o.vx || 0; vy = o.vy || 0; }
+    if (!estimate) vx = vy = 0;
     // 從這筆回報的 GPS 時間算起：資料沒變時，目標位置會跟著時間往前，不會再把車拉回舊點
-    const age = Math.max(0, (now - gps) / 1000), used = Math.min(age, MAX_AGE_S), base = merc(lon, lat);
+    const age = Math.max(0, (now - gps) / 1000), used = Math.min(age, MAX_AGE_S), base = base0;
     const mt = [base[0] + vx * used, base[1] + vy * used];
-    Object.assign(o, {route:b.RouteName?.Zh_tw || '', dir:b.Direction, speed:b.Speed, az, time:b.GPSTime, gps, lat, lon});
-    o.pend = {mt, vx, vy, cap: Math.max(0, MAX_AGE_S - age)}; // 新的移動資料等畫面更新時才一起換上，避免中途位置不一致
+    Object.assign(o, {route:b.RouteName?.Zh_tw || '', dir:b.Direction, speed:b.Speed, az, time:b.GPSTime, gps, lat, lon, base});
+    o.pend = {mt, vx, vy, cap: estimate ? Math.max(0, MAX_AGE_S - age) : 0}; // 新的移動資料等畫面更新時才一起換上，避免中途位置不一致
     next.push(o);
   }
   const keep = new Set(next.map(o => o.plate));
@@ -289,7 +297,11 @@ function distFrom(dest){
 async function loadTrains(){
   const res = await Promise.allSettled(METRO_OPS.map(op => tdx(`/v2/Rail/Metro/LiveBoard/${op}`)));
   if (res[0].status !== 'fulfilled') throw res[0].reason;
-  boards = res.flatMap(r => r.status === 'fulfilled' ? r.value : []);
+  const nowMs = Date.now();
+  // 實測有些列是 5～10 分鐘前的舊資料（顯示 0 分＝進站），會變成停在站上的假列車，超過 3 分鐘的就不用
+  boards = res.flatMap(r => r.status === 'fulfilled' ? r.value : []).filter(b => {
+    const t = Date.parse(b.SrcUpdateTime || b.UpdateTime || ''); return !Number.isFinite(t) || nowMs - t < 3*60000; });
+  const est = new Map(boards.map(b => [b.DestinationStationID + '|' + b.StationID, Number(b.EstimateTime)]));
   const prevByDest = new Map(); // 同一方向上一輪的列車，用來接續動畫
   for (const t of trains) (prevByDest.get(t.dest) || prevByDest.set(t.dest, []).get(t.dest)).push(t);
   const next = [];
@@ -304,6 +316,8 @@ async function loadTrains(){
       if (S.id in dist) { const prevs = neighbors(S.id).filter(n => dist[n] === dist[S.id] + 1); if (prevs.length === 1) P = mrt.stations[prevs[0]]; }
     }
     // 到站倒數只到分鐘，所以「m 分」代表大約還有 (m-1)～m 分鐘。換算成這一段路上可能的位置範圍
+    // 同一班車會出現在好幾站的看板上。上一站的下一班比這一站早至少 1 分鐘到，代表這班車還沒到上一站，交給上一站算
+    if (P) { const mP = est.get(dest + '|' + P.id); if (Number.isFinite(mP) && mP <= m - 1) continue; }
     let seg = null, travel = 0, fLo = 1, fHi = 1;
     if (m > 0) {
       if (!P) continue; // 起點站或分岔處，無法判斷從哪邊來
@@ -332,7 +346,7 @@ async function loadTrains(){
     const mt = atF(f);
     const [lon, lat] = unmerc(...mt);
     let vx = 0, vy = 0, cap = 0;
-    if (m > 0) { vx = (mS[0] - mP[0]) / travel; vy = (mS[1] - mP[1]) / travel; cap = (1 - f) * travel; } // 照站間行駛時間往下一站走，到站就停
+    if (m > 0 && estimate) { vx = (mS[0] - mP[0]) / travel; vy = (mS[1] - mP[1]) / travel; cap = (1 - f) * travel; } // 照站間行駛時間往下一站走，到站就停
     const cur = old ? {mf:old.mf, mt:old.mt, vx:old.vx, vy:old.vy, cap:old.cap, dur:old.dur} : {mf:mt, mt, vx:0, vy:0, cap:0, dur:0};
     next.push({...base, key: S.id + '>' + (dest || ''), lat, lon, az: P ? bearing(P, S) : 0, ...cur, pend:{mt, vx, vy, cap}});
   }
@@ -400,7 +414,8 @@ const ORIGIN = merc(121.53, 25.045);
 function merc(lon, lat){ const s = Math.sin(lat*Math.PI/180); return [(lon+180)/360, .5 - Math.log((1+s)/(1-s))/(4*Math.PI)]; }
 function unmerc(x, y){ return [x*360 - 180, Math.atan(Math.sinh(Math.PI*(1 - 2*y))) * 180/Math.PI]; }
 // 移動模型：畫面位置 = 從舊位置滑到新位置（補間）＋ 照估算速度往前推（從 GPS 回報時間起最多推 MAX_AGE_S 秒）
-const MAX_AGE_S = 45, SPEED_FACTOR = .7; // 從 GPS 回報時間起最多推算 45 秒；用最後時速的七成，路口停等時比較不會跑過頭
+const MAX_AGE_S = 20; // 從 GPS 回報時間起最多推算 20 秒（真實資料約每 20～30 秒回報一次）
+let estimate = store.get('estimate') === true; // 「推算」開關：預設只顯示回報位置，打開才在兩筆回報之間推算
 let tweenT0 = 0, tweenDur = 0;              // tweenDur：這一輪最長的修正動畫（毫秒）
 const ease = () => { if (!tweenDur) return 1; const k = Math.min(1, (performance.now() - tweenT0) / tweenDur); return 1 - (1 - k) ** 3; };
 const elapsed = () => (performance.now() - tweenT0) / 1000;
@@ -733,7 +748,7 @@ function renderNear(){
 function showKey(){
   const c = cred() || {};
   openSheet('key', 'TDX 金鑰', `
-    <p class="note" style="margin-top:0">到 TDX 運輸資料流通服務註冊會員後，在「會員中心 › 資料服務 › API 金鑰」可以看到 Client Id 和 Client Secret。貼上後地圖會每 30 秒自動更新。</p>
+    <p class="note" style="margin-top:0">到 TDX 運輸資料流通服務註冊會員後，在「會員中心 › 資料服務 › API 金鑰」可以看到 Client Id 和 Client Secret。貼上後地圖會每 12 秒自動更新。</p>
     <label class="f"><span>Client Id</span><input id="cid" type="text" autocomplete="off" value="${esc(c.id || '')}"></label>
     <label class="f"><span>Client Secret</span><input id="csec" type="password" autocomplete="off" value="${esc(c.secret || '')}"></label>
     <div class="btns"><button class="btn" data-act="clearKey">清除</button><button class="btn main" data-act="saveKey">儲存</button></div>
@@ -741,7 +756,7 @@ function showKey(){
 }
 
 // ===================== 更新流程 =====================
-let busy = false, timer = null, lastOk = 0, mapError = '';
+let busy = false, timer = null, lastOk = 0, mapError = '', refreshN = 0;
 function setLive(state, text){ $('live').className = state; $('liveText').textContent = text; }
 function showMsg(t){ $('msg').textContent = t || ''; $('msg').classList.toggle('show', !!t); }
 async function refresh(){
@@ -763,7 +778,7 @@ async function refresh(){
   const time = new Date().toLocaleTimeString('zh-TW', {hour12:false, hour:'2-digit', minute:'2-digit'});
   if (errs.length && !lastOk) setLive('err', '讀取失敗'); else setLive(cred() ? 'on' : '', time);
   if (mapError) errs.unshift(mapError);
-  showMsg(errs.length ? errs.join('；') : (!cred() ? '還沒設定 TDX 金鑰：現在只在你點右上角的時間時更新，而且次數有限。到「金鑰設定」加入金鑰後會每 30 秒自動更新。' : ''));
+  showMsg(errs.length ? errs.join('；') : (!cred() ? '還沒設定 TDX 金鑰：現在只在你點右上角的時間時更新，而且次數有限。到「金鑰設定」加入金鑰後會每 12 秒自動更新。' : ''));
   busy = false;
 }
 function schedule(){
@@ -780,6 +795,15 @@ const toggle = (key, el) => { layerOn[key] = !layerOn[key]; el.classList.toggle(
 $('chipBus').addEventListener('click', e => toggle('bus', e.currentTarget));
 $('chipMrt').addEventListener('click', e => toggle('mrt', e.currentTarget));
 $('chipKey').addEventListener('click', showKey);
+const setEstChip = () => { $('chipEst').classList.toggle('on', estimate); $('chipEst').setAttribute('aria-pressed', estimate); $('chipEst').textContent = estimate ? '推算：開' : '推算：關'; };
+setEstChip();
+$('chipEst').addEventListener('click', () => {
+  estimate = !estimate; store.set('estimate', estimate); setEstChip();
+  // 立刻換成新的模式：關掉時車子回到最後回報的位置，打開時從下一筆資料開始推算
+  for (const b of buses) b.pend = {mt: b.base || merc(b.lon, b.lat), vx:0, vy:0, cap:0};
+  for (const t of trains) { const p = merc(t.lon, t.lat); t.pend = {mt:p, vx:0, vy:0, cap:0}; }
+  pushFrame(true); if (estimate) refresh();
+});
 $('btn3d').addEventListener('click', () => set3d(!is3d));
 $('nearBtn').addEventListener('click', showNear);
 $('sheetClose').addEventListener('click', closeSheet);
