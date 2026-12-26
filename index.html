@@ -126,7 +126,7 @@ body.sheet-open #fabs{bottom:calc(var(--sheet-h,0px) + 12px)}
 const API = 'https://tdx.transportdata.tw/api/basic';
 const TOKEN_URL = 'https://tdx.transportdata.tw/auth/realms/TDXConnect/protocol/openid-connect/token';
 const BASE_STYLE = 'https://tiles.openfreemap.org/styles/positron';
-const REFRESH_MS = 30000, TWEEN_MS = 1400;
+const REFRESH_MS = 30000;
 const METRO_OPS = ['TRTC', 'NTMC']; // 台北捷運、新北捷運（環狀線、淡海輕軌、安坑輕軌）
 const LINE_COLOR = {BL:'#1e90ff', BR:'#d39a4a', R:'#ff2d55', G:'#16c172', O:'#ffb627', Y:'#ffe14d', V:'#e0c040', K:'#c2a383'};
 const LINE_NAME = {BL:'板南線', BR:'文湖線', R:'淡水信義線', G:'松山新店線', O:'中和新蘆線', Y:'環狀線', V:'淡海輕軌', K:'安坑輕軌'};
@@ -215,15 +215,22 @@ async function loadBuses(){
   if (!latest.size && err) throw err;
   const cutoff = Date.now() - 5*60000; // 5 分鐘以上沒回報的車不顯示
   const next = [];
+  const now = Date.now();
   for (const b of latest.values()) {
-    if (b.GPSTime && Date.parse(b.GPSTime) < cutoff) continue;
-    const plate = String(b.PlateNumb || ''), lat = b.BusPosition.PositionLat, lon = b.BusPosition.PositionLon;
+    const gps = b.GPSTime ? Date.parse(b.GPSTime) : now;
+    if (gps < cutoff) continue;
+    const plate = String(b.PlateNumb || '');
     let o = busByPlate.get(plate);
-    if (!o) { o = {plate}; busByPlate.set(plate, o); o.mf = merc(lon, lat); }
-    else o.mf = curMerc(o);
-    Object.assign(o, {route:b.RouteName?.Zh_tw || '', dir:b.Direction, speed:b.Speed, az:Number(b.Azimuth) || 0, time:b.GPSTime, lat, lon, mt:merc(lon, lat)});
+    if (o && o.gps && gps < o.gps) { next.push(o); continue; } // 比畫面上那筆還舊的回報不採用，免得往回跳
+    const lat = b.BusPosition.PositionLat, lon = b.BusPosition.PositionLon;
+    if (!o) { o = {plate}; busByPlate.set(plate, o); }
     const mps = Number(b.Speed) >= 3 ? Number(b.Speed) / 3.6 * SPEED_FACTOR : 0; // 幾乎沒在動的車就不推算
-    [o.vx, o.vy] = velocity(lat, mps, o.az); o.cap = EXTRAP_S;
+    const az = Number(b.Azimuth) || 0, [vx, vy] = velocity(lat, mps, az);
+    // 從這筆回報的 GPS 時間算起：資料沒變時，目標位置會跟著時間往前，不會再把車拉回舊點
+    const age = Math.max(0, (now - gps) / 1000), used = Math.min(age, MAX_AGE_S), base = merc(lon, lat);
+    const mt = [base[0] + vx * used, base[1] + vy * used];
+    Object.assign(o, {route:b.RouteName?.Zh_tw || '', dir:b.Direction, speed:b.Speed, az, time:b.GPSTime, gps, lat, lon});
+    o.pend = {mt, vx, vy, cap: Math.max(0, MAX_AGE_S - age)}; // 新的移動資料等畫面更新時才一起換上，避免中途位置不一致
     next.push(o);
   }
   const keep = new Set(next.map(o => o.plate));
@@ -296,29 +303,38 @@ async function loadTrains(){
       const dist = distFrom(dest);
       if (S.id in dist) { const prevs = neighbors(S.id).filter(n => dist[n] === dist[S.id] + 1); if (prevs.length === 1) P = mrt.stations[prevs[0]]; }
     }
-    let lat, lon;
-    if (m === 0) { lat = S.lat; lon = S.lon; }
-    else {
+    // 到站倒數只到分鐘，所以「m 分」代表大約還有 (m-1)～m 分鐘。換算成這一段路上可能的位置範圍
+    let seg = null, travel = 0, fLo = 1, fHi = 1;
+    if (m > 0) {
       if (!P) continue; // 起點站或分岔處，無法判斷從哪邊來
-      const seg = mrt.segs[P.id + '>' + S.id];
-      const travel = (seg && seg.run) || km(P, S) / 0.6 * 60; // 沒資料時以約 36 公里/小時推算秒數
-      if (m*60 > travel + 45) continue; // 這班車還在更前面，會由前一站的看板算到
-      const f = Math.max(0, Math.min(1, 1 - m*60/travel));
-      lat = P.lat + (S.lat-P.lat)*f; lon = P.lon + (S.lon-P.lon)*f;
+      seg = mrt.segs[P.id + '>' + S.id]; travel = (seg && seg.run) || km(P, S) / 0.6 * 60; // 沒資料時以約 36 公里/小時推算秒數
+      if ((m - 1) * 60 > travel + 30) continue; // 這班車還在更前面，會由前一站的看板算到
+      fLo = Math.max(0, 1 - (m * 60 + 15) / travel); fHi = Math.min(1, Math.max(fLo, 1 - Math.max(0, m * 60 - 75) / travel));
     }
-    // 找同方向、距離最近（約 1.5 公里內）的上一輪列車當作同一班，平滑移動過去
-    let old = null, best = 1.5;
-    for (const t of prevByDest.get(dest) || []) { if (t.used) continue; const d = km({lat, lon}, {lat:t.lat, lon:t.lon}); if (d < best) { best = d; old = t; } }
+    const mP = P ? merc(P.lon, P.lat) : null, mS = merc(S.lon, S.lat);
+    const atF = f => mP ? [mP[0] + (mS[0] - mP[0]) * f, mP[1] + (mS[1] - mP[1]) * f] : mS;
+    // 找同方向的上一輪列車當作同一班
+    let old = null, best = 1.2, oldPos = null;
+    for (const t of prevByDest.get(dest) || []) {
+      if (t.used) continue; const p = curMerc(t), d = Math.hypot(p[0] - mS[0], p[1] - mS[1]) * C_M / 1000;
+      const dSeg = mP ? Math.min(d, Math.hypot(p[0] - mP[0], p[1] - mP[1]) * C_M / 1000) : d;
+      if (dSeg < best) { best = dSeg; old = t; oldPos = p; }
+    }
     if (old) old.used = true;
-    // 往下一站移動，剩下的時間用到站倒數（以分鐘為單位，所以抓保守一點），到站就停
-    let vx = 0, vy = 0, cap = 0;
-    if (m > 0 && P) {
-      const seg = mrt.segs[P.id + '>' + S.id], travel = (seg && seg.run) || km(P, S) / 0.6 * 60;
-      const rem = Math.max(20, Math.min(m * 60, travel)), a = merc(lon, lat), z = merc(S.lon, S.lat);
-      vx = (z[0] - a[0]) / rem; vy = (z[1] - a[1]) / rem; cap = rem;
+    // 目前畫面上的位置投影到這一段，落在範圍內就不動，超出才移到最近的邊
+    let f = m === 0 ? 1 : (fLo + fHi) / 2;
+    if (oldPos && mP && m > 0) {
+      const dx = mS[0] - mP[0], dy = mS[1] - mP[1], L2 = dx*dx + dy*dy || 1;
+      const fc = ((oldPos[0] - mP[0]) * dx + (oldPos[1] - mP[1]) * dy) / L2;
+      const off = Math.abs((oldPos[0] - mP[0]) * dy - (oldPos[1] - mP[1]) * dx) / Math.sqrt(L2) * C_M;
+      if (off < 200 && fc > -0.2 && fc < 1.2) f = Math.min(fHi, Math.max(fLo, fc));
     }
-    next.push({...base, key: S.id + '>' + (dest || ''), lat, lon, az: P ? bearing(P, S) : 0,
-      mf: old ? curMerc(old) : merc(lon, lat), mt: merc(lon, lat), vx, vy, cap});
+    const mt = atF(f);
+    const [lon, lat] = unmerc(...mt);
+    let vx = 0, vy = 0, cap = 0;
+    if (m > 0) { vx = (mS[0] - mP[0]) / travel; vy = (mS[1] - mP[1]) / travel; cap = (1 - f) * travel; } // 照站間行駛時間往下一站走，到站就停
+    const cur = old ? {mf:old.mf, mt:old.mt, vx:old.vx, vy:old.vy, cap:old.cap, dur:old.dur} : {mf:mt, mt, vx:0, vy:0, cap:0, dur:0};
+    next.push({...base, key: S.id + '>' + (dest || ''), lat, lon, az: P ? bearing(P, S) : 0, ...cur, pend:{mt, vx, vy, cap}});
   }
   trains = next;
 }
@@ -383,22 +399,27 @@ function box(lat, lon, az, s){
 const ORIGIN = merc(121.53, 25.045);
 function merc(lon, lat){ const s = Math.sin(lat*Math.PI/180); return [(lon+180)/360, .5 - Math.log((1+s)/(1-s))/(4*Math.PI)]; }
 function unmerc(x, y){ return [x*360 - 180, Math.atan(Math.sinh(Math.PI*(1 - 2*y))) * 180/Math.PI]; }
-// 移動模型：畫面位置 = 從舊位置滑到新位置（補間）＋ 照估算速度往前推（最多推 EXTRAP_S 秒）
-const EXTRAP_S = 30, SPEED_FACTOR = .7; // 估算時用最後時速的七成，路口停等時比較不會跑過頭
-let tweenT0 = 0, tweenDur = 0;
+// 移動模型：畫面位置 = 從舊位置滑到新位置（補間）＋ 照估算速度往前推（從 GPS 回報時間起最多推 MAX_AGE_S 秒）
+const MAX_AGE_S = 45, SPEED_FACTOR = .7; // 從 GPS 回報時間起最多推算 45 秒；用最後時速的七成，路口停等時比較不會跑過頭
+let tweenT0 = 0, tweenDur = 0;              // tweenDur：這一輪最長的修正動畫（毫秒）
 const ease = () => { if (!tweenDur) return 1; const k = Math.min(1, (performance.now() - tweenT0) / tweenDur); return 1 - (1 - k) ** 3; };
 const elapsed = () => (performance.now() - tweenT0) / 1000;
+const easeOf = v => { if (!v.dur) return 1; const k = Math.min(1, (performance.now() - tweenT0) / v.dur); return 1 - (1 - k) ** 3; };
 function curMerc(v){
   if (!v.mt) return merc(v.lon, v.lat);
-  const k = ease(), s = Math.min(elapsed(), v.cap || 0);
+  const k = easeOf(v), s = Math.min(elapsed(), v.cap || 0);
   return [v.mf[0] + (v.mt[0] - v.mf[0]) * k + v.vx * s, v.mf[1] + (v.mt[1] - v.mf[1]) * k + v.vy * s];
 }
+const C_M = 40075016.686 * Math.cos(25.05*Math.PI/180); // 台北附近：墨卡托 1 單位約等於多少公尺
+// 修正距離越大，滑過去的時間越長（1.2～5 秒），不會一下子跳很遠
+const blendMs = (a, b) => Math.min(5000, Math.max(1200, 800 + Math.hypot(a[0]-b[0], a[1]-b[1]) * C_M * 7));
 const curLL = v => unmerc(...curMerc(v));
 // 公尺/秒 + 方位角 → 墨卡托座標/秒
 function velocity(lat, mps, azDeg){ const C = 40075016.686 * Math.cos(lat*Math.PI/180), a = azDeg*Math.PI/180; return [mps*Math.sin(a)/C, -mps*Math.cos(a)/C]; }
-const VS = `attribute vec2 a_from; attribute vec2 a_to; attribute vec4 a_color; attribute float a_size; attribute vec2 a_vel; attribute float a_cap;
-uniform mat4 u_matrix; uniform float u_t; uniform float u_s; uniform float u_px; varying vec4 v_color; varying float v_px;
-void main(){ vec2 p = mix(a_from, a_to, u_t) + a_vel * min(u_s, a_cap); gl_Position = u_matrix * vec4(p, 0.0, 1.0); gl_PointSize = a_size * u_px; v_color = a_color; v_px = gl_PointSize; }`;
+const VS = `attribute vec2 a_from; attribute vec2 a_to; attribute vec4 a_color; attribute float a_size; attribute vec2 a_vel; attribute float a_cap; attribute float a_dur;
+uniform mat4 u_matrix; uniform float u_s; uniform float u_px; varying vec4 v_color; varying float v_px;
+void main(){ float k = a_dur > 0.0 ? clamp(u_s * 1000.0 / a_dur, 0.0, 1.0) : 1.0; k = 1.0 - (1.0 - k) * (1.0 - k) * (1.0 - k);
+  vec2 p = mix(a_from, a_to, k) + a_vel * min(u_s, a_cap); gl_Position = u_matrix * vec4(p, 0.0, 1.0); gl_PointSize = a_size * u_px; v_color = a_color; v_px = gl_PointSize; }`;
 const FS = `precision mediump float; varying vec4 v_color; varying float v_px; uniform float u_ring;
 void main(){ vec2 c = gl_PointCoord * 2.0 - 1.0; float d = length(c); if (d > 1.0) discard;
   float aa = 2.5 / max(v_px, 1.0), core = 0.46;
@@ -415,28 +436,29 @@ function pointLayer(id, ring){
     onAdd(m, gl){
       const sh = (t, src) => { const o = gl.createShader(t); gl.shaderSource(o, src); gl.compileShader(o); return o; };
       prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(prog);
-      for (const a of ['a_from','a_to','a_color','a_size','a_vel','a_cap']) loc[a] = gl.getAttribLocation(prog, a);
-      for (const u of ['u_matrix','u_t','u_s','u_px','u_ring']) loc[u] = gl.getUniformLocation(prog, u);
+      for (const a of ['a_from','a_to','a_color','a_size','a_vel','a_cap','a_dur']) loc[a] = gl.getAttribLocation(prog, a);
+      for (const u of ['u_matrix','u_s','u_px','u_ring']) loc[u] = gl.getUniformLocation(prog, u);
       buf = gl.createBuffer();
     },
     set(data){ pending = data; if (map) map.triggerRepaint(); },
     render(gl, m){
-      if (pending) { gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, pending, gl.DYNAMIC_DRAW); n = pending.length / 12; pending = null; }
+      if (pending) { gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, pending, gl.DYNAMIC_DRAW); n = pending.length / 13; pending = null; }
       if (!n || (is3d && map.getZoom() >= 13)) return; // 3D 近看時改用立體方塊
       const mm = Array.from(m); for (let i = 0; i < 4; i++) mm[12+i] = m[i]*ORIGIN[0] + m[4+i]*ORIGIN[1] + m[12+i];
       const z = map.getZoom(), px = Math.min(36, Math.max(5.5, 6 * Math.pow(2, (z - 12) * .5))) * devicePixelRatio;
       gl.useProgram(prog); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-      const F = 4, st = 12 * F;
+      const F = 4, st = 13 * F;
       gl.enableVertexAttribArray(loc.a_from); gl.vertexAttribPointer(loc.a_from, 2, gl.FLOAT, false, st, 0);
       gl.enableVertexAttribArray(loc.a_to); gl.vertexAttribPointer(loc.a_to, 2, gl.FLOAT, false, st, 2*F);
       gl.enableVertexAttribArray(loc.a_color); gl.vertexAttribPointer(loc.a_color, 4, gl.FLOAT, false, st, 4*F);
       gl.enableVertexAttribArray(loc.a_size); gl.vertexAttribPointer(loc.a_size, 1, gl.FLOAT, false, st, 8*F);
       gl.enableVertexAttribArray(loc.a_vel); gl.vertexAttribPointer(loc.a_vel, 2, gl.FLOAT, false, st, 9*F);
       gl.enableVertexAttribArray(loc.a_cap); gl.vertexAttribPointer(loc.a_cap, 1, gl.FLOAT, false, st, 11*F);
-      gl.uniformMatrix4fv(loc.u_matrix, false, mm); gl.uniform1f(loc.u_t, ease()); gl.uniform1f(loc.u_s, elapsed()); gl.uniform1f(loc.u_px, px); gl.uniform1f(loc.u_ring, ring);
+      gl.enableVertexAttribArray(loc.a_dur); gl.vertexAttribPointer(loc.a_dur, 1, gl.FLOAT, false, st, 12*F);
+      gl.uniformMatrix4fv(loc.u_matrix, false, mm); gl.uniform1f(loc.u_s, elapsed()); gl.uniform1f(loc.u_px, px); gl.uniform1f(loc.u_ring, ring);
       gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       gl.drawArrays(gl.POINTS, 0, n);
-      for (const a of ['a_from','a_to','a_color','a_size','a_vel','a_cap']) gl.disableVertexAttribArray(loc[a]);
+      for (const a of ['a_from','a_to','a_color','a_size','a_vel','a_cap','a_dur']) gl.disableVertexAttribArray(loc[a]);
       if (ease() < 1) map.triggerRepaint();
     }
   };
@@ -512,33 +534,36 @@ function pushFrame(anim){
   const q = query(), vb = visible(), vt = layerOn.mrt ? trains : [];
   $('nBus').textContent = vb.length.toLocaleString(); $('nMrt').textContent = vt.length;
   const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const dur = anim && !reduce && !document.hidden ? TWEEN_MS : 0;
-  if (!anim) { const sNow = elapsed(); for (const v of buses.concat(trains)) { if (!v.mt) continue; const p = curMerc(v); v.mf = p; v.mt = p; v.cap = Math.max(0, (v.cap || 0) - sNow); } }
+  const smooth = anim && !reduce && !document.hidden;
+  for (const v of buses.concat(trains)) if (v.pend) { const from = v.mt ? curMerc(v) : v.pend.mt; Object.assign(v, v.pend); v.mf = from; delete v.pend; }
+  if (!anim) { const sNow = elapsed(); for (const v of buses.concat(trains)) { if (!v.mt) continue; const p = curMerc(v); v.mf = p; v.mt = p; v.cap = Math.max(0, (v.cap || 0) - sNow); v.dur = 0; } }
+  let maxDur = 0;
   const pack = (list, color, size) => {
-    const a = new Float32Array(list.length * 12); let i = 0;
+    const a = new Float32Array(list.length * 13); let i = 0;
     for (const v of list) {
       if (!v.mt) { v.mt = merc(v.lon, v.lat); v.mf = v.mt; v.vx = v.vy = v.cap = 0; }
-      if (!dur || Math.abs(v.mf[0] - v.mt[0]) > 6e-5 || Math.abs(v.mf[1] - v.mt[1]) > 6e-5) v.mf = v.mt; // 跳太遠（約 2 公里）就直接到位
+      if (!smooth || Math.abs(v.mf[0] - v.mt[0]) > 6e-5 || Math.abs(v.mf[1] - v.mt[1]) > 6e-5) v.mf = v.mt; // 跳太遠（約 2 公里）就直接到位
+      v.dur = v.mf === v.mt ? 0 : blendMs(v.mf, v.mt); maxDur = Math.max(maxDur, v.dur);
       const c = color(v);
       a[i++] = v.mf[0] - ORIGIN[0]; a[i++] = v.mf[1] - ORIGIN[1]; a[i++] = v.mt[0] - ORIGIN[0]; a[i++] = v.mt[1] - ORIGIN[1];
       a[i++] = c[0]; a[i++] = c[1]; a[i++] = c[2]; a[i++] = 1; a[i++] = size;
-      a[i++] = reduce ? 0 : v.vx || 0; a[i++] = reduce ? 0 : v.vy || 0; a[i++] = v.cap || 0;
+      a[i++] = reduce ? 0 : v.vx || 0; a[i++] = reduce ? 0 : v.vy || 0; a[i++] = v.cap || 0; a[i++] = v.dur || 0;
     }
     return a;
   };
   const busRgb = hexRgb(BUS_COLOR);
   busLayerGL.set(pack(vb, () => busRgb, q ? 2.6 : 1));
   trainLayerGL.set(pack(vt, t => hexRgb(LINE_COLOR[t.line] || '#888888'), 2.5));
-  tweenT0 = performance.now(); tweenDur = dur;
-  clearTimeout(pushFrame.t); pushFrame.t = setTimeout(afterTween, dur + 50);
-  if (!dur) afterTween();
+  tweenT0 = performance.now(); tweenDur = maxDur;
+  clearTimeout(pushFrame.t); pushFrame.t = setTimeout(afterTween, maxDur + 50);
+  if (!maxDur) afterTween();
   tick();
 }
 // 推算期間的重畫節奏：依縮放程度決定，遠看時車子每秒只移動不到 1 像素，就不必每秒重畫 60 次
 let tickT = 0, lastBoxes = 0;
 function tick(){
   clearTimeout(tickT);
-  if (!ready || document.hidden || elapsed() > EXTRAP_S + 1) return;
+  if (!ready || document.hidden || elapsed() > MAX_AGE_S + 6) return;
   const z = map.getZoom(), mpp = 40075016 * Math.cos(map.getCenter().lat*Math.PI/180) / (512 * 2 ** z);
   const fps = Math.max(1, Math.min(30, 2 * 12 / mpp)); // 以時速約 40 公里的車、每格移動半像素為準
   map.triggerRepaint();
