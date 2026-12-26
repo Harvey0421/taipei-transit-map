@@ -46,7 +46,8 @@ jobs:
         run: |
           cd app/android
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          # Maven 伺服器偶爾回「請求太頻繁」，失敗就等一下重試，最多 4 次
+          for i in 1 2 3 4; do ./gradlew assembleDebug --no-daemon && break; [ $i = 4 ] && exit 1; echo "retry $i"; sleep $((i*45)); done
           cp app/build/outputs/apk/debug/app-debug.apk ../../taipei-transit.apk
       - name: Publish release
         env:
